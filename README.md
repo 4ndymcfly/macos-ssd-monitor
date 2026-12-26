@@ -1,5 +1,7 @@
 <div align="center">
 
+**English** · [Español](README.es.md)
+
 <img src="assets/logo.svg" width="112" alt="macOS SSD Monitor logo">
 
 # macOS SSD Monitor
