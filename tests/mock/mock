@@ -1,0 +1,52 @@
+#!/bin/bash
+# Stands in for the system tools, with made-up disks. Every command links here.
+# SCENE changes what is "connected"; MOCK_ROOT holds the fake volumes.
+echo "${0##*/} $*" >> "${MOCK_CALLS:-/dev/null}"
+V="${MOCK_ROOT:-/tmp}"
+photos="\"MountPoint\":\"$V/Photos\","; [ "$SCENE" = unmounted ] && photos=""
+name="Photos"; [ "$SCENE" = oddname ] && name="My, odd | disk; \$(touch $V/pwned) 'é"; [ "$SCENE" = twins ] && name="Backup"
+smart() { # model firmware temp sensors spare_min wear hours cycles unsafe read written passed errors
+    echo "{\"model_name\":\"$1\",\"serial_number\":\"SECRET-SERIAL\",\"firmware_version\":\"$2\",\"nvme_version\":{\"string\":\"2.0\"},
+    \"smart_status\":{\"passed\":${12}},\"temperature\":{\"current\":$3,\"op_limit_max\":82,\"critical_limit_max\":85},
+    \"nvme_smart_health_information_log\":{\"critical_warning\":0,\"available_spare\":100,\"available_spare_threshold\":$5,\"percentage_used\":$6,
+    \"data_units_read\":${10},\"data_units_written\":${11},\"power_on_hours\":$7,\"power_cycles\":$8,\"unsafe_shutdowns\":$9,\"media_errors\":${13},
+    \"num_err_log_entries\":0,\"warning_temp_time\":0,\"critical_comp_time\":0$4}}"
+}
+case "${0##*/} $*" in
+"diskutil list -plist physical") case "$SCENE" in none) echo '{"WholeDisks":[]}' ;; internal) echo '{"WholeDisks":["disk0"]}' ;; *) echo '{"WholeDisks":["disk0","disk4","disk6"]}' ;; esac ;;
+"diskutil list -plist") echo "{\"AllDisksAndPartitions\":[
+    {\"DeviceIdentifier\":\"disk0\",\"Partitions\":[{\"DeviceIdentifier\":\"disk0s2\",\"Content\":\"Apple_APFS\"}]},
+    {\"DeviceIdentifier\":\"disk3\",\"APFSPhysicalStores\":[{\"DeviceIdentifier\":\"disk0s2\"}],\"APFSVolumes\":[{\"DeviceIdentifier\":\"disk3s1\",\"VolumeName\":\"Macintosh HD\",\"MountPoint\":\"/\"}]},
+    {\"DeviceIdentifier\":\"disk4\",\"Partitions\":[{\"DeviceIdentifier\":\"disk4s1\",\"Content\":\"EFI\",\"VolumeName\":\"EFI\"},{\"DeviceIdentifier\":\"disk4s2\",\"Content\":\"Apple_APFS\"}]},
+    {\"DeviceIdentifier\":\"disk5\",\"APFSPhysicalStores\":[{\"DeviceIdentifier\":\"disk4s2\"}],\"APFSVolumes\":[{$photos\"DeviceIdentifier\":\"disk5s1\",\"VolumeName\":\"$(printf '%s' "$name" | sed 's/["\\]/\\&/g')\"}]},
+    {\"DeviceIdentifier\":\"disk6\",\"Partitions\":[{\"DeviceIdentifier\":\"disk6s2\",\"Content\":\"Apple_APFS\"}]},
+    {\"DeviceIdentifier\":\"disk7\",\"APFSPhysicalStores\":[{\"DeviceIdentifier\":\"disk6s2\"}],\"APFSVolumes\":[{\"DeviceIdentifier\":\"disk7s2\",\"VolumeName\":\"Backup\",\"MountPoint\":\"$V/Backup\"}]}]}" ;;
+"diskutil apfs list -plist") echo '{"Containers":[{"Volumes":[{"DeviceIdentifier":"disk5s1","Roles":[]}]},{"Volumes":[{"DeviceIdentifier":"disk7s2","Roles":["Backup"]}]}]}' ;;
+"diskutil info -plist disk0") echo '{"MediaName":"APPLE SSD AP0512Z","BusProtocol":"Apple Fabric","Internal":true,"Size":500277792768}' ;;
+"diskutil info -plist disk4") echo '{"MediaName":"Example NVMe 2TB","BusProtocol":"PCI-Express","Internal":false,"Size":2000398934016}' ;;
+"diskutil info -plist disk6") echo '{"MediaName":"Example SATA SSD","BusProtocol":"USB","Internal":false,"Size":1000204886016}' ;;
+"diskutil info -plist /") echo '{"APFSContainerSize":494384795648,"APFSContainerFree":281000000000}' ;;
+"diskutil info -plist "*Photos) echo '{"APFSContainerSize":2000189177856,"APFSContainerFree":1240000000000}' ;;
+"diskutil info -plist "*Backup) echo '{"APFSContainerSize":999995129856,"APFSContainerFree":412000000000}' ;;
+"diskutil eject"*) echo ejected ;;
+"diskutil "*) echo "   Device Identifier: made up" ;;
+"smartctl -j -a disk0") smart "APPLE SSD AP0512Z" "1.0" 34 "" 99 1 412 655 6 31000000 18500000 true 0 ;;
+"smartctl -j -a disk4") case "$SCENE" in
+    failing) smart "Example NVMe 2TB" "EX1.2" 74 ',"temperature_sensors":[74,81]' 10 88 21900 900 64 90000000 80000000 false 3 ;;
+    *) smart "Example NVMe 2TB" "EX1.2" 41 ',"temperature_sensors":[41,48]' 10 2 1284 310 4 15400000 9700000 true 0 ;; esac ;;
+"smartctl -j -a "*) echo '{"smartctl":{"exit_status":2}}'; exit 2 ;;
+"smartctl "*) printf 'Model: made up\nSerial Number: SECRET-SERIAL\nIEEE EUI-64: SECRET-SERIAL\nTemperature: 41\n' ;;
+"system_profiler "*) echo '{"SPNVMeDataType":[{"_items":[{"bsd_name":"disk0","spnvme_trim_support":"Yes"},{"bsd_name":"disk4","spnvme_trim_support":"Yes","spnvme_linkspeed":"16.0 GT/s","spnvme_linkwidth":"x4"}]}]}' ;;
+"tmutil latestbackup") echo "/Volumes/.timemachine/X/$(date -v-3H +%Y-%m-%d-%H%M%S).backup" ;;
+"tmutil listbackups") printf '/a/1.backup\n/a/2.backup\n/a/3.backup\n' ;;
+"tmutil status") [ "$SCENE" = copying ] && echo 'Running = 1;' || echo 'Running = 0;' ;;
+"dd if=/dev/zero of="*) f="${2#of=}"; echo x > "$f"; [ "$SCENE" = interrupt ] && kill -INT "$PPID"; exit 0 ;;
+"dd "*|"sync "|"sudo purge") sleep 0.05 ;;
+"fio --version") echo fio-3 ;;
+"fio "*) case "$*" in
+        *--rw=write*) r="6005859 5865 1360000 2900000" ;; *--rw=read*) r="6689453 6533 1220000 1900000" ;;
+        *--rw=randread*) r="742187 185547 170000 350000" ;; *) r="609375 152344 208000 610000" ;; esac
+    set -- $r; r="{\"bw\":$1,\"iops\":$2,\"clat_ns\":{\"mean\":$3,\"percentile\":{\"99.000000\":$4}}}"; echo "{\"jobs\":[{\"error\":0,\"read\":$r,\"write\":$r}]}" ;;
+"log stream"*) echo "kernel disk4s1 terminated"; echo "kernel disk44 other"; exec sleep "${MOCK_SLEEP:-300}" ;;
+*) echo "mock: ${0##*/} $*" >&2; exit 9 ;;
+esac

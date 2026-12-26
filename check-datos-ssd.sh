@@ -1,592 +1,172 @@
 #!/bin/bash
+# Full analysis, with an optional speed test.
+#   ./check-datos-ssd.sh [--disk=NAME|all] [--speed-test | --fio] [--size=GB] [--yes]
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+require_tools
+detect_disks
 
-# =============================================================================
-# Script de Monitoreo Completo para SSDs
-# =============================================================================
-# Soporta: APPLE (interno) y SAMSUNG (externo)
-# Uso: ./check-datos-ssd.sh [--disk=apple|samsung] [--speed-test]
-# =============================================================================
-
-# Obtener directorio del script
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-# Cargar configuracion
-source "$SCRIPT_DIR/config.sh"
-
-# Configuracion del test de velocidad
-SPEED_TEST_SIZE_MB=1024  # 1GB
-
-# -----------------------------------------------------------------------------
-# Parsear argumentos
-# -----------------------------------------------------------------------------
-RUN_SPEED_TEST=false
-
+SPEED="" SIZE_MB=1024 YES=false
+FIO_RUNTIME="${FIO_RUNTIME:-10}"   # seconds per timed fio test
 for arg in "$@"; do
-    if parse_disk_arg "$arg"; then
-        continue
-    elif [ "$arg" = "--speed-test" ] || [ "$arg" = "-s" ]; then
-        RUN_SPEED_TEST=true
-    fi
+    case "$arg" in
+        --speed-test|-s) SPEED="${SPEED:-dd}" ;;
+        --fio) SPEED=fio ;;
+        --yes|-y) YES=true ;;
+        --size=*)
+            [[ "${arg#*=}" =~ ^[1-9][0-9]{0,3}$ ]] || die "$(t "--size needs a whole number of GB, e.g. --size=8" "--size necesita un número entero de GB, p. ej. --size=8")"
+            SIZE_MB=$((${arg#*=} * 1024)); SPEED="${SPEED:-dd}" ;;
+        *) parse_disk_arg "$arg" || die "$(t "unknown option" "opción desconocida"): $arg" ;;
+    esac
 done
+default_selection
 
-# Si no se especifico disco, usar Samsung por defecto (retrocompatibilidad)
-if [ ${#SELECTED_DISKS[@]} -eq 0 ]; then
-    if check_disk_available "$DISK_SAMSUNG_DEVICE"; then
-        SELECTED_DISKS=("SAMSUNG")
-        set_disk_samsung
-    elif check_disk_available "$DISK_APPLE_DEVICE"; then
-        SELECTED_DISKS=("APPLE")
-        set_disk_apple
-    else
-        echo -e "${RED}No hay discos disponibles${NC}"
-        exit 1
+show_disk() {
+    print_section "$(t Disk Disco)"
+    print_info "$(t Model Modelo)" "$MODEL"
+    print_info "$(t Device Dispositivo)" "$DEV"
+    print_info "$(t Connection Conexión)" "$(bus_label "$BUS")$(l=$(nvme_field spnvme_linkspeed); [ -n "$l" ] && printf ', PCIe %s %s' "$l" "$(nvme_field spnvme_linkwidth)")"
+    if load_smart; then
+        print_info Firmware "$SMART_FIRMWARE"
+        [ "$SHOW_SERIAL" = true ] && print_info "$(t "Serial number" "Número de serie")" "$SMART_SERIAL"
     fi
-fi
-
-# -----------------------------------------------------------------------------
-# Nota: sudo purge debe estar en sudoers sin password para mejor experiencia
-# Añadir con: echo "USER ALL=(ALL) NOPASSWD: /usr/sbin/purge" | sudo tee /etc/sudoers.d/purge-nopasswd
-# -----------------------------------------------------------------------------
-
-# =============================================================================
-# Funciones de Utilidad
-# =============================================================================
-
-print_header() {
-    echo -e "\n${BOLD}${CYAN}╔═══════════════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BOLD}${CYAN}║${WHITE}  $1${CYAN}${NC}"
-    echo -e "${BOLD}${CYAN}╚═══════════════════════════════════════════════════════════════════════╝${NC}\n"
+    return 0
 }
 
-print_section() {
-    echo -e "\n${BOLD}${BLUE}▶ $1${NC}"
-    echo -e "${BLUE}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+show_health() {
+    print_section "$(t Health Salud)"
+    if [ "$SMART_STATUS" = PASSED ]; then print_ok "$(t "SMART status" "Estado SMART")" "$SMART_STATUS"; else print_error "$(t "SMART status" "Estado SMART")" "${SMART_STATUS:-?}"; fi
+    print_level "$(t "Critical warnings" "Avisos críticos")" "${SMART_CRITICAL_WARNING:-0}" "$(printf '0x%02x' "${SMART_CRITICAL_WARNING:-0}")" 0 0
+    print_level "$(t "Wear" "Desgaste")" "${SMART_WEAR:-0}" "${SMART_WEAR:-0}%" 10 50
+    [ -n "$SMART_SPARE" ] && print_level "$(t "Spare capacity" "Capacidad de reserva")" $((100 - SMART_SPARE)) "$SMART_SPARE% ($(t minimum mínimo) ${SMART_SPARE_MIN:-?}%)" 10 50
+    print_level "$(t "Integrity errors" "Errores de integridad")" "${SMART_ERRORS:-0}" "${SMART_ERRORS:-0}" 0 0
+    [ -n "$SMART_ERROR_LOG" ] && print_info "$(t "Error log entries" "Entradas en el registro de errores")" "$SMART_ERROR_LOG"
+
+    print_section "$(t Temperature Temperatura)"
+    [ -n "$SMART_TEMP" ] && print_level "$(t Now Ahora)" "$SMART_TEMP" "${SMART_TEMP}°C" 49 69
+    [ -n "$SMART_TEMP1" ] && print_info "$(t "Sensors" "Sensores")" "${SMART_TEMP1}°C${SMART_TEMP2:+, ${SMART_TEMP2}°C}"
+    [ -n "$SMART_TEMP_WARN" ] && print_info "$(t "Limits" "Límites")" "$(t warning aviso) ${SMART_TEMP_WARN}°C${SMART_TEMP_CRIT:+, $(t critical crítico) ${SMART_TEMP_CRIT}°C}"
+    [ -n "$SMART_WARN_MIN" ] && print_level "$(t "Time above the limits" "Tiempo por encima de los límites")" "$SMART_WARN_MIN" "${SMART_WARN_MIN} + ${SMART_CRIT_MIN:-0} min" 0 60
+
+    print_section "$(t Usage Uso)"
+    [ -n "$SMART_HOURS" ] && print_info "$(t "Powered on" "Encendido")" "$SMART_HOURS h ($(LC_ALL=C awk -v h="$SMART_HOURS" 'BEGIN { printf "%.1f", h / 24 }') $(t days días))"
+    [ -n "$SMART_CYCLES" ] && print_info "$(t "Power cycles" "Ciclos de encendido")" "$SMART_CYCLES"
+    [ -n "$SMART_UNSAFE" ] && print_level "$(t "Unsafe shutdowns" "Apagados inseguros")" "$SMART_UNSAFE" "$SMART_UNSAFE" 5 20
+    print_info "$(t "Written" "Escritos")" "$(format_gb "$SMART_WRITTEN_GB")"
+    print_info "$(t "Read" "Leídos")" "$(format_gb "$SMART_READ_GB")"
 }
 
-print_info() {
-    echo -e "  ${CYAN}•${NC} $1: ${WHITE}$2${NC}"
+show_volume() {
+    print_section "$(t Volume Volumen)"
+    local trim; trim=$(nvme_field spnvme_trim_support)
+    if [ "$trim" = Yes ]; then print_ok TRIM "$(t enabled activado)"; else print_info TRIM "${trim:-$(t "not reported" "sin datos")}"; fi
+    load_space || { print_warning "$(t Space Espacio)" "$(t "volume not mounted" "volumen no montado")"; return; }
+    print_info "$(t "Mounted at" "Montado en")" "$VOLUME"
+    print_info "$(t Free Libre)" "$(format_gb "$SPACE_FREE") $(t of de) $(format_gb "$SPACE_TOTAL")"
+    print_level "$(t Used Usado)" "$SPACE_PCT" "$SPACE_PCT%" 79 89
 }
 
-print_ok() {
-    echo -e "  ${GREEN}✓${NC} $1: ${GREEN}$2${NC}"
+show_advice() {
+    print_section "$(t Summary Resumen)"
+    print_score
+    echo
+    local any=false
+    [ "${SMART_ERRORS:-0}" -gt 0 ] && any=true && print_error "$(t "Integrity errors" "Errores de integridad")" "$(t "back up your data now" "haz una copia de tus datos ya")"
+    [ "${SMART_TEMP:-0}" -gt 60 ] && any=true && print_warning "$(t Temperature Temperatura)" "$(t "check the ventilation" "revisa la ventilación")"
+    [ "${SMART_WEAR:-0}" -gt 50 ] && any=true && print_warning "$(t Wear Desgaste)" "$(t "plan a replacement" "ve pensando en un reemplazo")"
+    [ "${SMART_UNSAFE:-0}" -gt 20 ] && [ "$INTERNAL" != true ] && any=true && print_warning "$(t "Unsafe shutdowns" "Apagados inseguros")" "$(t "eject the disk before unplugging it" "expulsa el disco antes de desconectarlo")"
+    $any || print_ok "$(t Advice Consejo)" "$(t "nothing to do" "nada que hacer")"
 }
 
-print_warning() {
-    echo -e "  ${YELLOW}⚠${NC} $1: ${YELLOW}$2${NC}"
+# --- Speed -------------------------------------------------------------------
+
+# Reference figures for a sequential test, by type of connection
+rate_speed() { # rate_speed <label> <MB/s>
+    local good=3000 fair=1500 mbs=${2%.*}
+    [ "$INTERNAL" = true ] && good=2000 fair=1000
+    [ "$BUS" = USB ] && good=800 fair=350
+    if [ "$mbs" -ge "$good" ]; then print_ok "$1" "$(t excellent excelente)"
+    elif [ "$mbs" -ge "$fair" ]; then print_warning "$1" "$(t good bueno)"
+    else print_error "$1" "$(t "low, check the connection" "bajo, revisa la conexión")"; fi
 }
 
-print_error() {
-    echo -e "  ${RED}✗${NC} $1: ${RED}$2${NC}"
+TEST_FILE=""
+cleanup() { [ -n "$TEST_FILE" ] && rm -f "$TEST_FILE"; TEST_FILE=""; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+mbs_since() { LC_ALL=C awk -v mb="$SIZE_MB" -v a="$1" -v b="$(now)" 'BEGIN { d = b - a; if (d < .001) d = .001; printf "%.0f", mb * 1.048576 / d }'; }
+
+speed_dd() {
+    local start write read
+    start=$(now)
+    dd if=/dev/zero of="$TEST_FILE" bs=1m count="$SIZE_MB" 2>/dev/null && sync || { print_error dd "$(t "write failed" "ha fallado la escritura")"; return 1; }
+    write=$(mbs_since "$start")
+    print_ok "$(t "Sequential write" "Escritura secuencial")" "$write MB/s"
+    printf '  %s%s%s\n' "$DIM" "$(t "Emptying the system cache (needs sudo)…" "Vaciando la caché del sistema (necesita sudo)…")" "$NC"
+    local cached=false
+    sudo purge || { cached=true; print_warning "$(t Cache Caché)" "$(t "not emptied: the read figure will be too high" "sin vaciar: la lectura saldrá demasiado alta")"; }
+    start=$(now)
+    dd if="$TEST_FILE" of=/dev/null bs=1m 2>/dev/null
+    read=$(mbs_since "$start")
+    print_ok "$(t "Sequential read" "Lectura secuencial")" "$read MB/s"
+    echo
+    rate_speed "$(t Write Escritura)" "$write"
+    $cached || rate_speed "$(t Read Lectura)" "$read"
 }
 
-# =============================================================================
-# Funciones de Verificacion
-# =============================================================================
-
-check_requirements() {
-    print_header "VERIFICACION DE SISTEMA"
-
-    # Verificar que el disco existe
-    if ! diskutil info "$CURRENT_DISK_DEVICE" &>/dev/null; then
-        print_error "Disco" "El disco $CURRENT_DISK_DEVICE no esta conectado"
-        exit 1
-    fi
-    print_ok "Disco detectado" "$CURRENT_DISK_DEVICE ($CURRENT_DISK_NAME)"
-
-    # Verificar que smartctl esta disponible
-    if ! command -v smartctl &>/dev/null; then
-        print_error "smartctl" "No esta instalado. Instalar con: brew install smartmontools"
-        exit 1
-    fi
-    print_ok "smartctl" "Disponible"
-
-    # Verificar volumen montado (para speed test)
-    if [ -n "$CURRENT_DISK_VOLUME" ] && [ -d "$CURRENT_DISK_VOLUME" ]; then
-        print_ok "Volumen montado" "$CURRENT_DISK_VOLUME"
-    elif [ -d "$CURRENT_SPEED_TEST_PATH" ]; then
-        print_ok "Path de test" "$CURRENT_SPEED_TEST_PATH"
-    else
-        print_warning "Volumen" "No montado (speed test puede no funcionar)"
-    fi
+fio_job() { # fio_job <label> <rw> <block size> <queue depth> <read|write> [timed]
+    local extra=() out mbs iops avg p99
+    [ -n "$6" ] && extra=(--time_based --runtime="$FIO_RUNTIME")
+    out=$(fio --name="$2" --filename="$TEST_FILE" --size="${SIZE_MB}m" --rw="$2" --bs="$3" --iodepth="$4" \
+        --ioengine=posixaio --direct=1 --numjobs=1 ${extra[@]+"${extra[@]}"} --output-format=json 2>/dev/null |
+        jq -r --arg d "$5" '.jobs[0] | select(.error == 0) | .[$d]
+            | "\(.bw * 1024 / 1e6 | round) \(.iops | round) \(.clat_ns.mean / 1000 | round) \((.clat_ns.percentile["99.000000"] // 0) / 1000 | round)"' 2>/dev/null)
+    [ -n "$out" ] || { print_error "$1" "$(t "fio failed" "fio ha fallado")"; FIO_MBS=""; return 1; }
+    read -r mbs iops avg p99 <<< "$out"
+    print_ok "$1" "$mbs MB/s  ·  $iops IOPS  ·  $avg µs, p99 $p99 µs"
+    FIO_MBS=$mbs
 }
 
-show_disk_info() {
-    print_header "INFORMACION GENERAL DEL DISCO"
-
-    local info=$(diskutil info "$CURRENT_DISK_DEVICE")
-
-    local device_name=$(echo "$info" | grep "Device / Media Name:" | cut -d: -f2 | xargs)
-    local disk_size=$(echo "$info" | grep "Disk Size:" | cut -d: -f2 | cut -d'(' -f1 | xargs)
-    local protocol=$(echo "$info" | grep "Protocol:" | cut -d: -f2 | xargs)
-    local smart_status=$(echo "$info" | grep "SMART Status:" | cut -d: -f2 | xargs)
-
-    print_info "Tipo" "$CURRENT_DISK_NAME - $CURRENT_DISK_DESC"
-    print_info "Dispositivo" "$device_name"
-    print_info "Tamaño" "$disk_size"
-    print_info "Protocolo" "$protocol"
-
-    if [ "$smart_status" = "Verified" ]; then
-        print_ok "Estado SMART" "$smart_status"
-    else
-        print_error "Estado SMART" "$smart_status"
-    fi
+speed_fio() {
+    local write read
+    fio_job "$(t "Sequential write" "Escritura secuencial")" write 1m 8 write || return 1
+    write=$FIO_MBS
+    fio_job "$(t "Sequential read" "Lectura secuencial")" read 1m 8 read timed; read=$FIO_MBS
+    fio_job "$(t "Random read, 4K" "Lectura aleatoria, 4K")" randread 4k 32 read timed
+    fio_job "$(t "Random write, 4K" "Escritura aleatoria, 4K")" randwrite 4k 32 write timed
+    echo
+    rate_speed "$(t Write Escritura)" "$write"
+    [ -n "$read" ] && rate_speed "$(t Read Lectura)" "$read"
 }
 
-show_smart_health() {
-    print_header "ESTADO DE SALUD SMART"
-
-    local smart_data=$(smartctl -a "$CURRENT_DISK_DEVICE")
-
-    local overall_health=$(echo "$smart_data" | grep "SMART overall-health" | cut -d: -f2 | xargs)
-    if [ "$overall_health" = "PASSED" ]; then
-        print_ok "Estado General" "$overall_health"
-    else
-        print_error "Estado General" "$overall_health"
+speed_test() {
+    print_section "$(t "Speed test" "Test de velocidad") ($SPEED)"
+    local folder="$VOLUME" free_mb
+    [ "$INTERNAL" = true ] && folder="${TMPDIR:-/tmp}"
+    [ "$IS_TM" = true ] && { print_warning "$(t Skipped Omitido)" "$(t "nothing is written to a Time Machine disk" "en un disco de Time Machine no se escribe nada")"; return; }
+    [ -n "$folder" ] && [ -w "$folder" ] || { print_warning "$(t Skipped Omitido)" "$(t "no writable volume" "no hay un volumen en el que escribir")"; return; }
+    [ "$SPEED" = fio ] && ! command -v fio >/dev/null && { print_error fio "$(t "not installed: brew install fio" "no está instalado: brew install fio")"; return; }
+    free_mb=$(($(df -Pk "$folder" | awk 'NR == 2 { print $4 }') / 1024))
+    [ "$free_mb" -ge $((SIZE_MB + 5120)) ] || { print_error "$(t Space Espacio)" "$(t "not enough free space" "no hay espacio libre suficiente")"; return; }
+    if ! $YES; then
+        local reply
+        read -r -p "  $(t "This writes $((SIZE_MB / 1024)) GB to $NAME. Continue? [y/N]" "Se escribirán $((SIZE_MB / 1024)) GB en $NAME. ¿Continuar? [s/N]") " reply
+        [[ "$reply" =~ ^[YySs]$ ]] || return
     fi
-
-    local critical_warning=$(echo "$smart_data" | grep "Critical Warning:" | awk '{print $3}')
-    if [ "$critical_warning" = "0x00" ]; then
-        print_ok "Advertencias Criticas" "Ninguna ($critical_warning)"
-    else
-        print_error "Advertencias Criticas" "$critical_warning"
-    fi
-
-    local spare=$(echo "$smart_data" | grep "Available Spare:" | awk '{print $3}' | tr -d '%')
-    if [ -n "$spare" ]; then
-        if [ "$spare" -ge 90 ] 2>/dev/null; then
-            print_ok "Capacidad de Reserva" "${spare}%"
-        elif [ "$spare" -ge 50 ] 2>/dev/null; then
-            print_warning "Capacidad de Reserva" "${spare}%"
-        else
-            print_error "Capacidad de Reserva" "${spare}%"
-        fi
-    fi
-
-    local spare_threshold=$(echo "$smart_data" | grep "Available Spare Threshold:" | awk '{print $4}' | tr -d '%')
-    [ -n "$spare_threshold" ] && print_info "Umbral de Reserva" "${spare_threshold}%"
-
-    local percentage_used=$(echo "$smart_data" | grep "Percentage Used:" | awk '{print $3}' | tr -d '%')
-    if [ -n "$percentage_used" ]; then
-        if [ "$percentage_used" -le 10 ] 2>/dev/null; then
-            print_ok "Desgaste Total" "${percentage_used}%"
-        elif [ "$percentage_used" -le 50 ] 2>/dev/null; then
-            print_warning "Desgaste Total" "${percentage_used}%"
-        else
-            print_error "Desgaste Total" "${percentage_used}%"
-        fi
-    fi
-
-    local media_errors=$(echo "$smart_data" | grep "Media and Data Integrity Errors:" | awk '{print $6}')
-    if [ "$media_errors" = "0" ]; then
-        print_ok "Errores de Integridad" "$media_errors"
-    else
-        print_error "Errores de Integridad" "$media_errors"
-    fi
-
-    local error_log=$(echo "$smart_data" | grep "Error Information Log Entries:" | awk '{print $5}')
-    if [ "$error_log" = "0" ]; then
-        print_ok "Entradas de Error" "$error_log"
-    elif [ -n "$error_log" ]; then
-        print_error "Entradas de Error" "$error_log"
-    fi
+    TEST_FILE=$(mktemp "${folder%/}/.ssd-monitor.XXXXXX") || { TEST_FILE=""; return 1; }
+    "speed_$SPEED"
+    cleanup
 }
 
-show_temperatures() {
-    print_header "TEMPERATURAS"
-
-    local smart_data=$(smartctl -a "$CURRENT_DISK_DEVICE")
-
-    local current_temp=$(echo "$smart_data" | grep "^Temperature:" | awk '{print $2}')
-    local temp_warning=$(echo "$smart_data" | grep "Warning  Comp. Temp. Threshold:" | awk '{print $5}')
-    local temp_critical=$(echo "$smart_data" | grep "Critical Comp. Temp. Threshold:" | awk '{print $5}')
-
-    if [ -n "$current_temp" ]; then
-        if [ "$current_temp" -lt 50 ] 2>/dev/null; then
-            print_ok "Temperatura Actual" "${current_temp}°C (Excelente)"
-        elif [ "$current_temp" -lt 70 ] 2>/dev/null; then
-            print_warning "Temperatura Actual" "${current_temp}°C (Normal)"
-        else
-            print_error "Temperatura Actual" "${current_temp}°C (Alta)"
-        fi
-    else
-        print_info "Temperatura Actual" "No disponible"
-    fi
-
-    [ -n "$temp_warning" ] && print_info "Umbral de Advertencia" "${temp_warning}°C"
-    [ -n "$temp_critical" ] && print_info "Umbral Critico" "${temp_critical}°C"
-
-    local temp_sensor1=$(echo "$smart_data" | grep "Temperature Sensor 1:" | awk '{print $4}')
-    local temp_sensor2=$(echo "$smart_data" | grep "Temperature Sensor 2:" | awk '{print $4}')
-
-    [ -n "$temp_sensor1" ] && print_info "Sensor 1 (Controlador)" "${temp_sensor1}°C"
-    [ -n "$temp_sensor2" ] && print_info "Sensor 2 (NAND)" "${temp_sensor2}°C"
-
-    local warning_time=$(echo "$smart_data" | grep "Warning  Comp. Temperature Time:" | awk '{print $5}')
-    local critical_time=$(echo "$smart_data" | grep "Critical Comp. Temperature Time:" | awk '{print $5}')
-
-    if [ "$warning_time" = "0" ]; then
-        print_ok "Tiempo en Temp. Advertencia" "${warning_time} minutos"
-    elif [ -n "$warning_time" ]; then
-        print_warning "Tiempo en Temp. Advertencia" "${warning_time} minutos"
-    fi
-
-    if [ "$critical_time" = "0" ]; then
-        print_ok "Tiempo en Temp. Critica" "${critical_time} minutos"
-    elif [ -n "$critical_time" ]; then
-        print_error "Tiempo en Temp. Critica" "${critical_time} minutos"
-    fi
-}
-
-show_usage_stats() {
-    print_header "ESTADISTICAS DE USO"
-
-    local smart_data=$(smartctl -a "$CURRENT_DISK_DEVICE")
-
-    local power_on_hours=$(echo "$smart_data" | grep "Power On Hours:" | awk '{print $4}')
-    if [ -n "$power_on_hours" ]; then
-        local days=$(echo "scale=1; $power_on_hours/24" | bc)
-        print_info "Horas Encendido" "${power_on_hours}h (${days} dias)"
-    fi
-
-    local power_cycles=$(echo "$smart_data" | grep "Power Cycles:" | awk '{print $3}')
-    [ -n "$power_cycles" ] && print_info "Ciclos de Encendido" "$power_cycles"
-
-    local unsafe_shutdowns=$(echo "$smart_data" | grep "Unsafe Shutdowns:" | awk '{print $3}')
-    if [ -n "$unsafe_shutdowns" ]; then
-        if [ "$unsafe_shutdowns" -le 5 ] 2>/dev/null; then
-            print_ok "Apagados Inseguros" "$unsafe_shutdowns"
-        elif [ "$unsafe_shutdowns" -le 20 ] 2>/dev/null; then
-            print_warning "Apagados Inseguros" "$unsafe_shutdowns (Revisar expulsion del disco)"
-        else
-            print_error "Apagados Inseguros" "$unsafe_shutdowns (Demasiados!)"
-        fi
-    fi
-
-    local data_read=$(echo "$smart_data" | grep "Data Units Read:" | awk '{print $4}' | tr -d ',')
-    local gb_read=$(echo "$smart_data" | grep "Data Units Read:" | grep -o '\[.*\]' | tr -d '[]')
-    [ -n "$gb_read" ] && print_info "Datos Leidos" "$gb_read"
-
-    local data_written=$(echo "$smart_data" | grep "Data Units Written:" | awk '{print $4}' | tr -d ',')
-    local gb_written=$(echo "$smart_data" | grep "Data Units Written:" | grep -o '\[.*\]' | tr -d '[]')
-    [ -n "$gb_written" ] && print_info "Datos Escritos" "$gb_written"
-
-    local read_commands=$(echo "$smart_data" | grep "Host Read Commands:" | awk '{print $4}' | tr -d ',.')
-    local write_commands=$(echo "$smart_data" | grep "Host Write Commands:" | awk '{print $4}' | tr -d ',.')
-    [ -n "$read_commands" ] && print_info "Comandos de Lectura" "$(printf "%'d" $read_commands 2>/dev/null || echo "$read_commands")"
-    [ -n "$write_commands" ] && print_info "Comandos de Escritura" "$(printf "%'d" $write_commands 2>/dev/null || echo "$write_commands")"
-
-    local busy_time=$(echo "$smart_data" | grep "Controller Busy Time:" | awk '{print $4}')
-    [ -n "$busy_time" ] && print_info "Tiempo Controlador Ocupado" "${busy_time} minutos"
-}
-
-show_nvme_info() {
-    print_header "INFORMACION NVME"
-
-    local smart_data=$(smartctl -a "$CURRENT_DISK_DEVICE")
-
-    local model=$(echo "$smart_data" | grep "Model Number:" | cut -d: -f2 | xargs)
-    print_info "Modelo" "$model"
-
-    local serial=$(echo "$smart_data" | grep "Serial Number:" | cut -d: -f2 | xargs)
-    print_info "Numero de Serie" "$serial"
-
-    local firmware=$(echo "$smart_data" | grep "Firmware Version:" | cut -d: -f2 | xargs)
-    print_info "Firmware" "$firmware"
-
-    local nvme_version=$(echo "$smart_data" | grep "NVMe Version:" | cut -d: -f2 | xargs)
-    [ -n "$nvme_version" ] && print_info "Version NVMe" "$nvme_version"
-
-    local capacity=$(echo "$smart_data" | grep "Total NVM Capacity:" | grep -o '\[.*\]' | tr -d '[]')
-    [ -n "$capacity" ] && print_info "Capacidad Total" "$capacity"
-}
-
-show_filesystem_info() {
-    print_header "SISTEMA DE ARCHIVOS"
-
-    # Para disco Apple, usar la raiz del sistema
-    local mount_path="$CURRENT_DISK_VOLUME"
-    if [ "$CURRENT_DISK_NAME" = "APPLE" ]; then
-        mount_path="/"
-    fi
-
-    if [ -z "$mount_path" ] || [ ! -d "$mount_path" ]; then
-        print_warning "Volumen" "No montado actualmente"
-        return
-    fi
-
-    # Tipo de filesystem
-    if [ "$CURRENT_DISK_NAME" = "APPLE" ]; then
-        print_info "Tipo de Sistema" "APFS (Sistema)"
-    else
-        local volume_info=$(diskutil info "$mount_path" 2>/dev/null)
-        local fs_type=$(echo "$volume_info" | grep "Type (Bundle):" | cut -d: -f2 | xargs)
-        [ -n "$fs_type" ] && print_info "Tipo de Sistema" "$fs_type"
-    fi
-
-    # TRIM Support - Detectar por BSD Name del disco
-    local trim_support=$(system_profiler SPNVMeDataType 2>/dev/null | grep -B 20 "BSD Name: $CURRENT_DISK_DEVICE$" | grep "TRIM Support:" | cut -d: -f2 | xargs)
-    if [ "$trim_support" = "Yes" ]; then
-        print_ok "Soporte TRIM" "Activado"
-    elif [ -n "$trim_support" ]; then
-        print_warning "Soporte TRIM" "$trim_support"
-    else
-        print_info "Soporte TRIM" "No detectado"
-    fi
-
-    # Espacio en disco
-    local total_space used_space available_space usage_percent
-
-    if [ "$CURRENT_DISK_NAME" = "APPLE" ]; then
-        # Para APFS del sistema, obtener info real del contenedor
-        local apfs_container=$(diskutil info / 2>/dev/null | grep "APFS Container:" | awk '{print $3}')
-        if [ -n "$apfs_container" ]; then
-            local apfs_info=$(diskutil apfs list "$apfs_container" 2>/dev/null)
-            local total_bytes=$(echo "$apfs_info" | grep "Capacity Ceiling" | grep -o '[0-9]*' | head -1)
-            local used_bytes=$(echo "$apfs_info" | grep "Capacity In Use" | grep -o '[0-9]*' | head -1)
-            local free_bytes=$(echo "$apfs_info" | grep "Capacity Not Allocated" | grep -o '[0-9]*' | head -1)
-            # Extraer porcentaje específicamente (ej: "50.2% used" -> "50")
-            usage_percent=$(echo "$apfs_info" | grep "Capacity In Use" | grep -o '([0-9.]*%' | tr -d '(%' | cut -d'.' -f1)
-
-            total_space="$(echo "scale=0; $total_bytes / 1000000000" | bc) GB"
-            used_space="$(echo "scale=0; $used_bytes / 1000000000" | bc) GB"
-            available_space="$(echo "scale=0; $free_bytes / 1000000000" | bc) GB"
-        fi
-    else
-        local df_output=$(df -H "$mount_path" | tail -1)
-        total_space=$(echo "$df_output" | awk '{print $2}')
-        used_space=$(echo "$df_output" | awk '{print $3}')
-        available_space=$(echo "$df_output" | awk '{print $4}')
-        usage_percent=$(echo "$df_output" | awk '{print $5}' | tr -d '%')
-    fi
-
-    print_info "Espacio Total" "$total_space"
-    print_info "Espacio Usado" "$used_space"
-    print_info "Espacio Disponible" "$available_space"
-
-    if [ "$usage_percent" -lt 80 ] 2>/dev/null; then
-        print_ok "Uso del Disco" "${usage_percent}%"
-    elif [ "$usage_percent" -lt 90 ] 2>/dev/null; then
-        print_warning "Uso del Disco" "${usage_percent}%"
-    else
-        print_error "Uso del Disco" "${usage_percent}% (Casi lleno!)"
-    fi
-}
-
-run_speed_test() {
-    print_header "TEST DE VELOCIDAD"
-
-    local test_path="$CURRENT_SPEED_TEST_PATH"
-    local test_file="${test_path}/.speedtest_tmp_file_$$"
-
-    if [ ! -d "$test_path" ]; then
-        print_error "Test" "El path $test_path no existe"
-        return 1
-    fi
-
-    # Verificar permisos de escritura
-    if [ ! -w "$test_path" ]; then
-        print_error "Test" "Sin permisos de escritura en $test_path"
-        return 1
-    fi
-
-    echo -e "${CYAN}Ejecutando test de velocidad con archivo de ${SPEED_TEST_SIZE_MB}MB...${NC}"
-    echo -e "${CYAN}Path: $test_path${NC}\n"
-
-    # Test de Escritura
-    echo -e "${YELLOW}Probando velocidad de ESCRITURA...${NC}"
-    local write_start=$(date +%s.%N)
-    dd if=/dev/zero of="$test_file" bs=1m count=$SPEED_TEST_SIZE_MB 2>&1 | grep -v records
-    sync
-    local write_end=$(date +%s.%N)
-    local write_time=$(echo "$write_end - $write_start" | bc)
-    local write_speed=$(echo "scale=2; ($SPEED_TEST_SIZE_MB / $write_time)" | bc)
-
-    print_ok "Velocidad de Escritura" "${write_speed} MB/s (${write_time}s)"
-
-    # Limpiar cache del sistema para lectura real (no desde cache)
-    echo -e "${CYAN}Limpiando cache del sistema...${NC}"
-    sudo purge 2>/dev/null || echo -e "${YELLOW}(Cache no limpiada - lectura puede ser desde cache)${NC}"
-    sleep 2
-
-    # Test de Lectura
-    echo -e "\n${YELLOW}Probando velocidad de LECTURA...${NC}"
-    local read_start=$(date +%s.%N)
-    dd if="$test_file" of=/dev/null bs=1m 2>&1 | grep -v records
-    local read_end=$(date +%s.%N)
-    local read_time=$(echo "$read_end - $read_start" | bc)
-    local read_speed=$(echo "scale=2; ($SPEED_TEST_SIZE_MB / $read_time)" | bc)
-
-    print_ok "Velocidad de Lectura" "${read_speed} MB/s (${read_time}s)"
-
-    # Limpiar archivo temporal
-    rm -f "$test_file"
-    print_ok "Limpieza" "Archivo temporal eliminado"
-
-    # Evaluacion segun tipo de disco
-    echo ""
-    local expected_speed=3000
-    if [ "$CURRENT_DISK_NAME" = "APPLE" ]; then
-        expected_speed=2000  # El disco interno tiene diferentes expectativas
-    fi
-
-    if (( $(echo "$write_speed > $expected_speed" | bc -l) )); then
-        print_ok "Evaluacion Escritura" "Excelente rendimiento"
-    elif (( $(echo "$write_speed > 1500" | bc -l) )); then
-        print_warning "Evaluacion Escritura" "Buen rendimiento"
-    else
-        print_error "Evaluacion Escritura" "Rendimiento bajo, revisar conexion"
-    fi
-
-    if (( $(echo "$read_speed > $expected_speed" | bc -l) )); then
-        print_ok "Evaluacion Lectura" "Excelente rendimiento"
-    elif (( $(echo "$read_speed > 1500" | bc -l) )); then
-        print_warning "Evaluacion Lectura" "Buen rendimiento"
-    else
-        print_error "Evaluacion Lectura" "Rendimiento bajo, revisar conexion"
-    fi
-}
-
-show_summary() {
-    print_header "RESUMEN EJECUTIVO - $CURRENT_DISK_NAME"
-
-    local smart_data=$(smartctl -a "$CURRENT_DISK_DEVICE")
-
-    local overall_health=$(echo "$smart_data" | grep "SMART overall-health" | cut -d: -f2 | xargs)
-    local percentage_used=$(echo "$smart_data" | grep "Percentage Used:" | awk '{print $3}' | tr -d '%')
-    local current_temp=$(echo "$smart_data" | grep "^Temperature:" | awk '{print $2}')
-    local media_errors=$(echo "$smart_data" | grep "Media and Data Integrity Errors:" | awk '{print $6}')
-    local unsafe_shutdowns=$(echo "$smart_data" | grep "Unsafe Shutdowns:" | awk '{print $3}')
-    local spare=$(echo "$smart_data" | grep "Available Spare:" | awk '{print $3}' | tr -d '%')
-
-    # Valores por defecto
-    [ -z "$percentage_used" ] && percentage_used=0
-    [ -z "$current_temp" ] && current_temp=0
-    [ -z "$media_errors" ] && media_errors=0
-    [ -z "$spare" ] && spare=100
-
-    # Calcular puntuacion de salud
-    local health_score=100
-
-    if [ "$overall_health" != "PASSED" ]; then
-        health_score=$((health_score - 50))
-    fi
-
-    if [ "$percentage_used" -gt 80 ] 2>/dev/null; then
-        health_score=$((health_score - 30))
-    elif [ "$percentage_used" -gt 50 ] 2>/dev/null; then
-        health_score=$((health_score - 15))
-    elif [ "$percentage_used" -gt 20 ] 2>/dev/null; then
-        health_score=$((health_score - 5))
-    fi
-
-    if [ "$current_temp" -gt 70 ] 2>/dev/null; then
-        health_score=$((health_score - 20))
-    elif [ "$current_temp" -gt 60 ] 2>/dev/null; then
-        health_score=$((health_score - 10))
-    fi
-
-    if [ "$media_errors" -gt 0 ] 2>/dev/null; then
-        health_score=$((health_score - 40))
-    fi
-
-    if [ "$spare" -lt 50 ] 2>/dev/null; then
-        health_score=$((health_score - 30))
-    elif [ "$spare" -lt 90 ] 2>/dev/null; then
-        health_score=$((health_score - 10))
-    fi
-
-    # Mostrar puntuacion
-    echo -e "${BOLD}Puntuacion de Salud del Disco:${NC}"
-    if [ $health_score -ge 90 ]; then
-        echo -e "${GREEN}${BOLD}  ████████████████████  ${health_score}/100 - EXCELENTE${NC}"
-    elif [ $health_score -ge 70 ]; then
-        echo -e "${YELLOW}${BOLD}  ███████████████      ${health_score}/100 - BUENO${NC}"
-    elif [ $health_score -ge 50 ]; then
-        echo -e "${YELLOW}${BOLD}  ██████████           ${health_score}/100 - REGULAR${NC}"
-    else
-        echo -e "${RED}${BOLD}  █████                ${health_score}/100 - CRITICO${NC}"
-    fi
-
-    echo ""
-    print_info "Estado SMART" "$overall_health"
-    print_info "Desgaste" "${percentage_used}%"
-    [ "$current_temp" != "0" ] && print_info "Temperatura" "${current_temp}°C"
-    print_info "Errores de Medios" "$media_errors"
-    [ "$spare" != "100" ] && print_info "Capacidad de Reserva" "${spare}%"
-
-    # Recomendaciones
-    echo ""
-    echo -e "${BOLD}${MAGENTA}Recomendaciones:${NC}"
-
-    if [ -n "$unsafe_shutdowns" ] && [ "$unsafe_shutdowns" -gt 30 ] 2>/dev/null; then
-        echo -e "  ${YELLOW}⚠${NC} Hay $unsafe_shutdowns apagados inseguros. Recuerda expulsar el disco antes de desconectar."
-    fi
-
-    if [ "$current_temp" -gt 60 ] 2>/dev/null; then
-        echo -e "  ${YELLOW}⚠${NC} Temperatura elevada (${current_temp}°C). Asegurate de buena ventilacion."
-    fi
-
-    if [ "$percentage_used" -gt 50 ] 2>/dev/null; then
-        echo -e "  ${YELLOW}⚠${NC} Desgaste al ${percentage_used}%. Considera planificar reemplazo."
-    fi
-
-    if [ "$media_errors" -gt 0 ] 2>/dev/null; then
-        echo -e "  ${RED}✗${NC} Se detectaron $media_errors errores de integridad. ¡Hacer backup inmediatamente!"
-    fi
-
-    if [ $health_score -ge 90 ]; then
-        echo -e "  ${GREEN}✓${NC} El disco esta en condiciones optimas. Continua con buenas practicas."
-    fi
-}
-
-# =============================================================================
-# Funcion Principal
-# =============================================================================
-
-run_full_check() {
-    local disk_name="$1"
-    set_disk_by_name "$disk_name"
-
-    echo -e "${BOLD}${WHITE}"
-    echo "╔═══════════════════════════════════════════════════════════════════════╗"
-    echo "║                                                                       ║"
-    echo "║       Monitor de Salud - $CURRENT_DISK_NAME"
-    echo "║       $CURRENT_DISK_DESC"
-    echo "║                                                                       ║"
-    echo "╚═══════════════════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-    echo -e "${CYAN}Fecha: $(date '+%Y-%m-%d %H:%M:%S')${NC}"
-    echo -e "${CYAN}Sistema: $(sw_vers -productName) $(sw_vers -productVersion)${NC}\n"
-
-    check_requirements
-    show_disk_info
-    show_nvme_info
-    show_smart_health
-    show_temperatures
-    show_usage_stats
-    show_filesystem_info
-
-    # Speed test si se solicita
-    if [ "$RUN_SPEED_TEST" = true ]; then
-        echo ""
-        read -p "$(echo -e ${YELLOW}¿Ejecutar test de velocidad? Esto escribira ${SPEED_TEST_SIZE_MB}MB. [y/N]:${NC} )" -n 1 -r
-        echo
-        if [[ $REPLY =~ ^[Yy]$ ]]; then
-            run_speed_test
-        fi
-    fi
-
-    show_summary
-
-    echo -e "\n${BOLD}${CYAN}╔═══════════════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BOLD}${CYAN}║${WHITE}  Analisis completado exitosamente                                     ${CYAN}║${NC}"
-    echo -e "${BOLD}${CYAN}╚═══════════════════════════════════════════════════════════════════════╝${NC}\n"
-}
-
-# =============================================================================
-# Ejecutar
-# =============================================================================
-
-for disk in "${SELECTED_DISKS[@]}"; do
-    run_full_check "$disk"
+for i in "${SELECTED[@]}"; do
+    use_disk "$i"
+    print_header "$NAME"
+    show_disk
+    if [ -n "$SMART_STATUS" ]; then show_health; else print_warning SMART "$(no_smart_note)"; fi
+    show_volume
+    [ "$IS_TM" = true ] && { print_section "Time Machine"; print_time_machine; }
+    [ -n "$SPEED" ] && speed_test
+    [ -n "$SMART_STATUS" ] && show_advice
 done
+echo

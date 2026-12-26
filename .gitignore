@@ -19,5 +19,7 @@ Backups/
 *.swp
 *.swo
 
-# Claude
+# Local
+config.local.sh
 .claude/
+.remember/

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="An SSD with a heartbeat line">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fbbf24"/><stop offset="1" stop-color="#4ade80"/></linearGradient></defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="#14121f" stroke="url(#g)" stroke-width="5"/>
+  <rect x="44" y="70" width="156" height="116" rx="14" fill="#1f2937" stroke="#4b5563" stroke-width="5"/>
+  <path d="M200 88H216V108H200M200 118H216V168H200" fill="#fbbf24"/>
+  <path d="M58 128H86L98 100L118 158L134 112L143 128H186" fill="none" stroke="url(#g)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

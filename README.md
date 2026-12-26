@@ -1,288 +1,111 @@
+<div align="center">
+
+<img src="assets/logo.svg" width="112" alt="macOS SSD Monitor logo">
+
 # macOS SSD Monitor
 
-![macOS](https://img.shields.io/badge/macOS-Sonoma%2B-blue)
-![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M1%2FM2%2FM3%2FM4-green)
-![Bash](https://img.shields.io/badge/Bash-5.0%2B-orange)
-![License](https://img.shields.io/badge/License-MIT-yellow)
+**The health of every SSD connected to your Mac, in your terminal.**<br>
+SMART data, temperature, speed and history, for the internal disk and the external ones.
 
-A comprehensive SSD health monitoring system for macOS with multi-disk support. Monitor your internal Apple SSD and external drives with an interactive dashboard, detailed SMART analysis, temperature tracking, and historical metrics.
+![macOS](https://img.shields.io/badge/macOS-27-14121f?logo=apple) ![Bash](https://img.shields.io/badge/bash-3.2%2B-15803d?logo=gnubash&logoColor=white) ![License](https://img.shields.io/badge/license-MIT-b45309)
 
-## Features
+<img src="assets/dashboard.png" width="760" alt="Dashboard with three disks and the menu of options">
 
-- **Multi-Disk Support** - Monitor internal Apple SSDs and external drives simultaneously
-- **Interactive Dashboard** - User-friendly menu-driven interface with color-coded output
-- **SMART Analysis** - Complete SMART data reading including health status, wear level, and error counts
-- **Temperature Monitoring** - Real-time temperature with multi-sensor support
-- **Speed Testing** - Read/write performance benchmarks with cache bypass
-- **Historical Tracking** - CSV-based metrics logging with trend visualization
-- **Disconnect Monitor** - Real-time kernel event monitoring for external drives
-- **Shell Aliases** - Quick access commands for common operations
-- **Health Scoring** - Visual health assessment with color indicators
+<sub>All screenshots use made-up disks.</sub>
 
-## Screenshot
+</div>
 
-![Main Menu](screenshots/01-main-menu.png)
-*Interactive dashboard on Mac Mini M4 with internal Apple SSD 256GB*
+## What it does
 
-## Requirements
+- **Finds your disks by itself**: internal, NVMe over Thunderbolt or USB4, and USB. Nothing to configure, even if macOS changes their `diskN` number.
+- **Health at a glance**: SMART status, wear, errors, TRIM, free space and a score out of 100.
+- **Temperature**, live or over time.
+- **Speed tests** with `dd` or [`fio`](https://github.com/axboe/fio).
+- **History** of every disk, with trends and warnings.
+- **Time Machine**: date of the last backup and how many there are. It never writes to that disk.
+- **Disconnect monitor** for external disks that drop out for no apparent reason.
+- **English and Spanish**, following your Mac's language.
 
-- **macOS** Sonoma or later (tested on macOS 15.x)
-- **Apple Silicon** Mac (M1, M2, M3, M4)
-- **smartmontools** - For SMART data access
+## Install
 
-## Installation
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/yourusername/macos-ssd-monitor.git
+```sh
+git clone https://github.com/4ndymcfly/macos-ssd-monitor.git
 cd macos-ssd-monitor
-```
-
-### 2. Run the installer
-
-```bash
 ./install.sh
 ```
 
-The installer will:
-- Check and install `smartmontools` via Homebrew if needed
-- Detect available disks
-- Set execution permissions
-- Create required directories
-- Optionally configure shell aliases
+The installer checks the requirements, shows the disks it finds and offers to add the aliases. It needs [smartmontools](https://www.smartmontools.org) and `jq` (recent macOS versions include it), and offers to install them with [Homebrew](https://brew.sh). `fio` is optional.
 
-### Manual Installation
+Built and tested on macOS 27 with Apple Silicon; other versions are untested.
 
-If you prefer manual setup:
+## Use
 
-```bash
-# Install smartmontools
-brew install smartmontools
-
-# Set permissions
-chmod +x *.sh
-
-# Create directories
-mkdir -p logs reports
-
-# Run the dashboard
-./ssd-dashboard.sh
+```sh
+./ssd-dashboard.sh                               # interactive menu
+./quick-check.sh                                 # every disk, at a glance
+./check-datos-ssd.sh --disk=photos               # full analysis
+./check-datos-ssd.sh --disk=photos --fio --size=8   # plus a speed test with 8 GB
+./track-ssd-history.sh                           # save today's figures
+./view-history.sh                                # trends
 ```
 
-## Configuration
+`--disk=` takes a name, a number, `internal`, `external` or `all`. External disks are named after their volume.
 
-Edit `config.sh` to match your system's disks:
+<table>
+<tr>
+<td width="50%" valign="top"><img src="assets/quick-check.png" alt="Quick check of three disks"><br><b>Quick check</b></td>
+<td width="50%" valign="top"><img src="assets/full-analysis.png" alt="Full analysis of an external NVMe disk"><br><b>Full analysis</b></td>
+</tr>
+<tr>
+<td valign="top"><img src="assets/history.png" alt="History with a temperature chart"><br><b>History</b></td>
+<td valign="top"><img src="assets/speed-test.png" alt="Speed test with fio"><br><b>Speed test</b></td>
+</tr>
+</table>
 
-```bash
-# Primary Disk (internal)
-DISK_APPLE_DEVICE="disk0"           # Run 'diskutil list' to find yours
-DISK_APPLE_NAME="APPLE"
-DISK_APPLE_DESC="Internal Apple SSD"
+### Aliases
 
-# Secondary Disk (external)
-DISK_SAMSUNG_DEVICE="disk4"         # External disk identifier
-DISK_SAMSUNG_NAME="SAMSUNG"
-DISK_SAMSUNG_DESC="External Samsung SSD"
-DISK_SAMSUNG_VOLUME="/Volumes/ExternalSSD"  # Mount point
+`./setup-aliases.sh` adds these to your `.zshrc` (or `.bash_profile`), after making a backup. `--remove` takes them out.
+
+| Alias | | Alias | |
+|---|---|---|---|
+| `ssd` | dashboard | `ssd-fio` | speed test with `fio` |
+| `ssd-quick` | quick check | `ssd-track` | save today's figures |
+| `ssd-check` | full analysis | `ssd-history` | trends |
+| `ssd-speed` | speed test with `dd` | | |
+
+### Settings (optional)
+
+Copy [`config.example.sh`](config.example.sh) to `config.local.sh` to rename disks, set the language or keep the data in another folder.
+
+## Good to know
+
+- **SMART over USB is not available**: macOS does not let `smartctl` read it. Those disks still show space, speed and Time Machine. Thunderbolt and USB4 NVMe enclosures do work.
+- **Speed tests write to the disk**: 1 GB by default, and only after asking (unless you pass `--yes`). The temporary file is deleted even if you press Ctrl+C. Small tests mostly measure the disk's cache; use `--size=8` or more for a sustained figure.
+- `dd` needs `sudo` to empty the system cache before reading. `fio` does not.
+- **Serial numbers stay hidden**, also in exported reports, so you can share them. You can turn them on in the settings.
+- **The score is my own rule of thumb**, not a standard: it goes down with failed SMART status, errors, wear, heat and low spare capacity.
+- Everything stays on your Mac: nothing is sent anywhere.
+
+## Changes in 2.4
+
+- Disks are detected automatically; before, you had to edit `config.sh` by hand. That file is now `lib.sh`, and your settings go in `config.local.sh`.
+- Interface in English as well as Spanish.
+- New: `fio` tests, `--size`, live temperature and Time Machine status.
+- SMART is read as JSON, so figures no longer go missing with some regional formats.
+- Fixed: the history table was empty (it used a command macOS does not have), and aliases ended up in the wrong file for zsh users.
+
+Your `logs/ssd-history.csv` still works, but disks may have new names. Use `DISK_NAMES` to keep the old ones.
+
+## Tests
+
+```sh
+tests/run.sh        # every script, in both languages, against simulated disks
 ```
 
-### Finding Your Disk Identifiers
+## Credits
 
-```bash
-# List all disks
-diskutil list
-
-# Verify SMART support
-smartctl -a /dev/disk0
-```
-
-## Usage
-
-### Interactive Dashboard (Recommended)
-
-```bash
-./ssd-dashboard.sh
-# or with alias:
-ssd
-```
-
-At startup, select which disk(s) to analyze:
-1. **Primary** - Internal Apple SSD
-2. **Secondary** - External drive
-3. **Both** - Analyze both disks sequentially
-
-### Command-Line Options
-
-```bash
-# Quick health check
-./quick-check.sh --disk=apple
-
-# Full analysis
-./check-datos-ssd.sh --disk=samsung
-
-# Full analysis with speed test
-./check-datos-ssd.sh --disk=apple --speed-test
-
-# View history
-./view-history.sh --disk=all
-
-# Record current metrics
-./track-ssd-history.sh
-```
-
-![Quick Check](screenshots/02-quick-check.png)
-*Fast health overview showing SMART status, temperature (27°C), TRIM status, APFS space, and health score (100/100)*
-
-### Available Aliases
-
-After running `setup-aliases.sh`:
-
-| Alias | Description |
-|-------|-------------|
-| `ssd` | Interactive dashboard |
-| `ssd-quick` | Quick health check |
-| `ssd-check` | Full analysis |
-| `ssd-speed` | Analysis + speed test |
-| `ssd-temp` | Temperature of all disks |
-| `ssd-health` | SMART health status |
-| `ssd-info` | Disk information |
-| `ssd-eject` | Safely eject external disk |
-| `ssd-history` | View metrics history |
-| `ssd-track` | Record current metrics |
-
-## Dashboard Menu Options
-
-| Option | Description |
-|--------|-------------|
-| 1 | Quick Check - Fast health overview |
-| 2 | Full Analysis - Detailed SMART report |
-| 3 | Speed Test - Read/write benchmarks |
-| 4 | View Temperatures - Current thermal status |
-| 5 | View History - Historical metrics and trends |
-| 6 | Record Metrics - Save current state to CSV |
-| 7 | Export Report - Generate detailed text report |
-| 8 | Disk Info - System and APFS details |
-| 9 | Eject Disk - Safely unmount external drive |
-| m | Monitor Disconnects - Kernel event watcher (external only) |
-| 0 | Exit |
-
-## Monitored Metrics
-
-![Full Analysis](screenshots/03-full-analysis.png)
-*Detailed SMART analysis including NVMe information, health status, and real-time temperature monitoring*
-
-### SMART Data
-- Overall health status (PASSED/FAILED)
-- Critical warnings
-- Available spare capacity
-- Percentage used (wear level)
-- Media and data integrity errors
-- Error log entries
-
-### Temperature
-- Current temperature
-- Sensor 1 & 2 readings (when available)
-- Warning threshold indicators
-- Time spent at critical temperatures
-
-### Usage Statistics
-- Power-on hours
-- Power cycle count
-- Unsafe shutdowns
-- Data written (TB)
-- Data read (TB)
-- Host read/write commands
-
-### File System
-- APFS container information
-- Total/used/available space
-- TRIM support status
-
-## File Structure
-
-```
-macos-ssd-monitor/
-├── README.md              # This documentation
-├── LICENSE                # MIT License
-├── config.sh              # Disk configuration
-├── install.sh             # Installation script
-├── setup-aliases.sh       # Shell alias setup
-├── ssd-dashboard.sh       # Main interactive dashboard
-├── check-datos-ssd.sh     # Full analysis script
-├── quick-check.sh         # Quick check script
-├── track-ssd-history.sh   # Metrics recording
-├── view-history.sh        # History visualization
-├── logs/                  # Metrics CSV files (created on first run)
-└── reports/               # Exported reports (created on first run)
-```
-
-## Historical Data
-
-![History](screenshots/04-history.png)
-*Historical tracking with temperature evolution graph and per-disk statistics*
-
-Metrics are stored in CSV format at `logs/ssd-history.csv`:
-
-```csv
-disk_name,timestamp,date,power_on_hours,power_cycles,unsafe_shutdowns,temperature,...
-APPLE,1735689600,2025-01-01 12:00:00,1234,456,2,35,...
-SAMSUNG,1735689650,2025-01-01 12:00:50,567,89,5,42,...
-```
-
-## Troubleshooting
-
-### "smartctl not found"
-```bash
-brew install smartmontools
-```
-
-### "Permission denied" errors
-```bash
-chmod +x *.sh
-```
-
-### Disk not detected
-1. Run `diskutil list` to find the correct disk identifier
-2. Update `DISK_*_DEVICE` in `config.sh`
-3. For external disks, ensure they're connected and mounted
-
-### Speed test asks for password
-The speed test uses `sudo purge` to clear disk cache. You can optionally add a sudoers rule:
-```bash
-echo "$USER ALL=(ALL) NOPASSWD: /usr/sbin/purge" | sudo tee /etc/sudoers.d/purge-nopasswd
-```
-
-### External disk shows wrong values
-- Verify the volume mount point in `DISK_SAMSUNG_VOLUME`
-- Check that TRIM is supported for external enclosures
-
-## Technical Notes
-
-### TRIM Detection
-Uses `system_profiler SPNVMeDataType` with BSD Name filtering to accurately detect TRIM support per disk.
-
-### APFS Space Calculation
-For internal Apple SSDs, uses `diskutil apfs list` to get actual container usage, as `df /` only reports the sealed system volume.
-
-### Terminal Reset
-Uses `printf '\033c'` for complete terminal reset including scrollback buffer.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+[smartmontools](https://www.smartmontools.org) reads the SMART data and [fio](https://github.com/axboe/fio) runs the benchmarks.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- [smartmontools](https://www.smartmontools.org/) for SMART data access
-- Apple's `diskutil` for disk management utilities
+[MIT](LICENSE)
